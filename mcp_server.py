@@ -1,17 +1,11 @@
 """威纶通 EasyBuilder Pro 工程 (.emtp/.cmtp) 编辑 MCP —— stdio JSON-RPC，零第三方依赖。
 
-工具:
-    hmi_open            打开工程
-    hmi_find_widgets    按描述/标签/地址/类型定位控件
-    hmi_set_widgets     批量改字段（标签地址 / 范围上下限 / 描述 / 设备名）
-    hmi_apply_csv       按 CSV 批量改
-    hmi_save            保存并自校验
-    hmi_verify          只读自检（解析 → 重打包 → 字节比对）
-
-设计要点:
-    * 不改工程结构，只按"字段字节跨度"原位替换，其余字节原样保留；
-    * 保存前用新流重新定位被改控件并逐字段比对，不一致就中止；
-    * 未做任何修改时，重打包必须与原始文件逐字节一致。
+基于 langsisi/ebpro_hmi_mcp 扩展，新增：
+    hmi_list_windows        列出工程所有窗口页面
+    hmi_inspect_window      提取窗口完整空间布局（文字、指示灯颜色、按钮、邻近说明文字、当前绑定）
+    hmi_list_embedded_tags  直接读取 CMTP 内嵌的 TIA UDT / DB 标签库
+    hmi_lookup_io           检索外部 Excel (.xlsx) / CSV / JSON IO 表与变量表，自动转换西门子地址
+    hmi_set_widgets         支持按 offset 或 description 批量修改绝对地址（含 siemens_address 自动换算）/符号标签/设备名/文字/上下限
 """
 
 from __future__ import annotations
@@ -20,22 +14,36 @@ import csv
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ebpro_hmi import container  # noqa: E402
 from ebpro_hmi.anchor import Widget  # noqa: E402
+from ebpro_hmi.assets import PictureColorResolver, extract_embedded_tia_tags  # noqa: E402
 from ebpro_hmi.document import Document, DocumentError  # noqa: E402
+from ebpro_hmi.io_table import (  # noqa: E402
+    REG_TO_SIEMENS_AREA,
+    SIEMENS_AREA_TO_REG,
+    eb_to_siemens,
+    load_io_table,
+    search_io_entries,
+    siemens_to_eb,
+)
+from ebpro_hmi.spatial import build_window_layout  # noqa: E402
 
-SERVER_INFO = {"name": "ebpro-hmi", "version": "0.1.0"}
+SERVER_INFO = {"name": "ebpro-hmi", "version": "0.3.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 _SESSIONS: dict[str, Document] = {}
+_RESOLVERS: dict[str, PictureColorResolver] = {}
+_IO_CACHE: dict[str, dict[str, Any]] = {}
 _CURRENT: str | None = None
+_USE_CONTENT_LENGTH: bool = False
 
 
 # --------------------------------------------------------------------------
-# 会话与工具实现
+# 会话与辅助函数
 # --------------------------------------------------------------------------
 
 
@@ -51,35 +59,179 @@ def _doc(file: str | None) -> Document:
     return _SESSIONS[_CURRENT]
 
 
-def _widget_brief(w: Widget) -> dict:
-    return {
-        "offset": hex(w.offset),
-        "part_type": f"0x{w.part_type:02X}",
-        "type_name": w.type_name,
-        "description": w.description,
-        "slots": [
-            {
+def _resolver(file: str | None) -> PictureColorResolver:
+    doc = _doc(file)
+    key = file or _CURRENT or ""
+    if key not in _RESOLVERS:
+        wins = doc.list_windows()
+        first_win = wins[0][0] if wins else len(doc.stream)
+        _RESOLVERS[key] = PictureColorResolver(doc.stream, first_window_offset=first_win)
+    return _RESOLVERS[key]
+
+
+def _io_table(path: str) -> dict[str, Any]:
+    if path not in _IO_CACHE:
+        _IO_CACHE[path] = load_io_table(path)
+    return _IO_CACHE[path]
+
+
+def _widget_brief(w: Widget) -> dict[str, Any]:
+    slots = []
+    for i, s in enumerate(w.slots):
+        if s.device_name or s.address_str or s.tag_name:
+            entry: dict[str, Any] = {
                 "index": i,
                 "device": s.device_name,
+                "reg_type": s.reg_type,
+                "area": REG_TO_SIEMENS_AREA.get(s.reg_type, ""),
                 "address": s.address_str,
                 "tag": s.tag_name,
                 "tag_type": s.tag_type,
                 "data_width": s.data_width,
             }
-            for i, s in enumerate(w.slots)
-            if s.device_name or s.address_str or s.tag_name
-        ],
+            siem = eb_to_siemens(s.reg_type, s.address_str)
+            if siem:
+                entry["siemens"] = siem
+            slots.append(entry)
+    return {
+        "offset": hex(w.offset),
+        "part_type": f"0x{w.part_type:02X}",
+        "type_name": w.type_name,
+        "description": w.description,
+        "labels": list(dict.fromkeys(t.strip() for t in w.labels if t and t.strip())),
+        "rect": list(w.rect) if w.rect is not None else None,
+        "slots": slots,
         "limits": list(w.limits) if w.limits is not None else None,
         "editable_fields": sorted(w.fields),
     }
 
 
-def tool_open(args: dict) -> dict:
+def _pick_default_slot(widget: Widget) -> int:
+    """选择默认修改的地址槽：数值/字设类优先 slot3..5，位灯/位开关类优先 slot0。"""
+    if widget.part_type in (0x1D, 0x1E, 0x1A, 0x1C):
+        for slot in (3, 4, 5):
+            if widget.slots[slot].tag_name or widget.slots[slot].address_str not in ("", "0"):
+                return slot
+        return 3
+    for slot in (0, 1, 3, 4, 5):
+        if widget.slots[slot].tag_name or widget.slots[slot].address_str not in ("", "0"):
+            return slot
+    return 0
+
+
+def _apply_slot_update(doc: Document, widget: Widget, spec: dict[str, Any], changed: list[str]) -> None:
+    slot = int(spec["slot"]) if spec.get("slot") is not None else _pick_default_slot(widget)
+    prefix = f"slot{slot}"
+
+    # 1. 支持直接传西门子地址，如 "Q50.2" / "I50.6" / "M12.3" / "DB200.DBX102.3"
+    siemens_addr = spec.get("siemens_address")
+    if siemens_addr:
+        conv = siemens_to_eb(str(siemens_addr))
+        if conv is None:
+            raise DocumentError(f"无法解析西门子地址: {siemens_addr!r}（示例: I50.6, Q24.2, M12.3, DB200.DBX102.3）")
+        doc.set(widget, f"{prefix}.reg_type", conv["reg_type"])
+        doc.set(widget, f"{prefix}.address", conv["address"])
+        changed.append(f"{prefix}.reg_type={conv['reg_type']}({conv['area']})")
+        changed.append(f"{prefix}.address={conv['address']}({conv['siemens']})")
+        # 若从符号标签切回绝对地址，且未显式指定 tag，则清空 tag 避免冲突
+        if "tag" not in spec and f"{prefix}.tag" in widget.fields and widget.slots[slot].tag_name:
+            doc.set(widget, f"{prefix}.tag", "")
+            changed.append(f"{prefix}.tag=''")
+
+    # 2. 显式指定 area / reg_type / address
+    if spec.get("area") is not None:
+        area = str(spec["area"])
+        if area not in SIEMENS_AREA_TO_REG:
+            raise DocumentError(f"未知区域 {area!r}，支持: {sorted(SIEMENS_AREA_TO_REG)}")
+        reg_type = SIEMENS_AREA_TO_REG[area]
+        doc.set(widget, f"{prefix}.reg_type", reg_type)
+        changed.append(f"{prefix}.reg_type={reg_type}({area})")
+    elif spec.get("reg_type") is not None:
+        reg_type = int(spec["reg_type"])
+        doc.set(widget, f"{prefix}.reg_type", reg_type)
+        changed.append(f"{prefix}.reg_type={reg_type}")
+
+    if spec.get("address") is not None:
+        addr = str(spec["address"])
+        doc.set(widget, f"{prefix}.address", addr)
+        changed.append(f"{prefix}.address={addr}")
+
+    # 3. 符号标签
+    if "tag" in spec and spec["tag"] is not None:
+        tag = str(spec["tag"])
+        doc.set(widget, f"{prefix}.tag", tag)
+        changed.append(f"{prefix}.tag={tag}")
+
+    # 4. 设备名
+    if spec.get("device") is not None:
+        dev = str(spec["device"])
+        dev_slot = int(spec.get("device_slot", slot))
+        doc.set(widget, f"slot{dev_slot}.device_name", dev)
+        changed.append(f"slot{dev_slot}.device_name={dev}")
+
+
+def _apply_item(doc: Document, item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("offset") is not None:
+        off_raw = item["offset"]
+        offset = int(str(off_raw), 0)
+        widget = doc.locate_offset(offset, include_static=True)
+    else:
+        desc = item.get("description")
+        if not desc:
+            raise DocumentError("每一项都需要 offset（推荐）或 description")
+        hits = doc.locate(description=desc)
+        if not hits:
+            raise DocumentError(f"找不到描述为 {desc!r} 的控件")
+        if len(hits) > 1 and item.get("index") is None:
+            raise DocumentError(f"描述 {desc!r} 命中 {len(hits)} 个控件，请改用 offset 或加 index")
+        widget = hits[int(item.get("index", 0)) if len(hits) > 1 else 0]
+
+    changed: list[str] = []
+
+    # 支持一次改多个槽位（例如交替开关 TS 同时改读槽 slot0 和写槽 slot1）
+    if isinstance(item.get("slots"), list):
+        for slot_spec in item["slots"]:
+            _apply_slot_update(doc, widget, slot_spec, changed)
+    elif any(item.get(k) is not None for k in ("siemens_address", "area", "reg_type", "address", "tag", "device")):
+        _apply_slot_update(doc, widget, item, changed)
+
+    if item.get("limits") is not None:
+        doc.set_limits(widget, item["limits"])
+        changed.append(f"limits={list(item['limits'])}")
+
+    if item.get("new_description") is not None:
+        doc.set_description(widget, str(item["new_description"]))
+        changed.append(f"description={item['new_description']}")
+
+    for key, value in (item.get("fields") or {}).items():
+        doc.set(widget, key, value)
+        changed.append(f"{key}={value}")
+
+    if not changed:
+        raise DocumentError(f"控件 0x{widget.offset:X} 未指定任何修改字段")
+
+    return {
+        "offset": hex(widget.offset),
+        "part_type": f"0x{widget.part_type:02X}",
+        "type_name": widget.type_name,
+        "description": widget.description,
+        "changed": changed,
+    }
+
+
+# --------------------------------------------------------------------------
+# MCP 工具实现
+# --------------------------------------------------------------------------
+
+
+def tool_open(args: dict[str, Any]) -> dict[str, Any]:
     path = args["file"]
     doc = Document.load(path)
     _SESSIONS[path] = doc
+    _RESOLVERS.pop(path, None)
     global _CURRENT
     _CURRENT = path
+    wins = doc.list_windows()
     return {
         "file": path,
         "format": f"0x{doc.info.format:X}",
@@ -88,10 +240,93 @@ def tool_open(args: dict) -> dict:
         "archive_version": f"0x{doc.info.archive_version:X}",
         "bytes": len(doc.raw),
         "encrypted": doc.info.encrypted,
+        "window_count": len(wins),
     }
 
 
-def tool_find(args: dict) -> dict:
+def tool_list_windows(args: dict[str, Any]) -> dict[str, Any]:
+    doc = _doc(args.get("file"))
+    kw = (args.get("keyword") or "").strip()
+    wins = doc.list_windows()
+    out = [
+        {"index": i, "offset": hex(off), "title": title}
+        for i, (off, title) in enumerate(wins)
+        if not kw or kw in title
+    ]
+    return {"count": len(out), "windows": out}
+
+
+def tool_inspect_window(args: dict[str, Any]) -> dict[str, Any]:
+    doc = _doc(args.get("file"))
+    title = args["window"]
+    include_colors = args.get("include_colors", True)
+    include_texts = args.get("include_texts", True)
+    raw_types = args.get("part_types")
+    part_types = {int(str(x), 0) for x in raw_types} if raw_types else None
+
+    widgets = doc.locate_window(title, include_static=True)
+    resolver = _resolver(args.get("file")) if include_colors else None
+    return build_window_layout(
+        title,
+        widgets,
+        resolver,
+        include_texts=include_texts,
+        part_types=part_types,
+    )
+
+
+def tool_list_embedded_tags(args: dict[str, Any]) -> dict[str, Any]:
+    doc = _doc(args.get("file"))
+    wins = doc.list_windows()
+    last_win_off = wins[-1][0] if wins else 0
+    data = extract_embedded_tia_tags(doc.stream, last_window_offset=last_win_off)
+
+    kw = (args.get("keyword") or "").strip().lower()
+    if kw:
+        data["udts"] = {
+            k: [m for m in v if kw in k.lower() or kw in m["name"].lower() or kw in m.get("comment", "").lower()]
+            for k, v in data["udts"].items()
+        }
+        data["udts"] = {k: v for k, v in data["udts"].items() if v}
+        data["blocks"] = {
+            k: [m for m in v if kw in k.lower() or kw in m["name"].lower() or kw in m.get("comment", "").lower()]
+            for k, v in data["blocks"].items()
+        }
+        data["blocks"] = {k: v for k, v in data["blocks"].items() if v}
+        data["udt_count"] = len(data["udts"])
+        data["block_count"] = len(data["blocks"])
+        data["total_members"] = sum(len(v) for v in data["udts"].values()) + sum(len(v) for v in data["blocks"].values())
+    return data
+
+
+def tool_lookup_io(args: dict[str, Any]) -> dict[str, Any]:
+    path = args["io_file"]
+    table = _io_table(path)
+    query = (args.get("query") or "").strip()
+    if not query and not args.get("sheet") and not args.get("area"):
+        return {
+            "file": table["file"],
+            "total": table["total"],
+            "sheets": table["sheets"],
+            "equipment_count": table["equipment_count"],
+            "sample_entries": table["entries"][:15],
+        }
+    hits = search_io_entries(
+        table,
+        query,
+        sheet=args.get("sheet"),
+        area=args.get("area"),
+        limit=int(args.get("limit", 40)),
+    )
+    return {
+        "file": table["file"],
+        "query": query,
+        "count": len(hits),
+        "matches": hits,
+    }
+
+
+def tool_find(args: dict[str, Any]) -> dict[str, Any]:
     doc = _doc(args.get("file"))
     hits = doc.locate(
         description=args.get("description"),
@@ -104,60 +339,7 @@ def tool_find(args: dict) -> dict:
     return {"count": len(hits), "widgets": [_widget_brief(w) for w in hits]}
 
 
-def _apply_item(doc: Document, item: dict) -> dict:
-    desc = item.get("description")
-    if not desc:
-        raise DocumentError("每一项都需要 description（控件描述）")
-    hits = doc.locate(description=desc)
-    if not hits:
-        raise DocumentError(f"找不到描述为 {desc!r} 的控件")
-    if len(hits) > 1 and not item.get("index"):
-        raise DocumentError(f"描述 {desc!r} 命中 {len(hits)} 个控件，请加 index 指定第几个（从 0 开始）")
-    widget = hits[int(item.get("index", 0)) if len(hits) > 1 else 0]
-
-    changed: list[str] = []
-    tag = item.get("tag")
-    if tag:
-        target_slot = item.get("slot")
-        if target_slot is None:
-            target_slot = _pick_tag_slot(widget)
-        doc.set(widget, f"slot{int(target_slot)}.tag", tag)
-        changed.append(f"slot{int(target_slot)}.tag={tag}")
-
-    limits = item.get("limits")
-    if limits:
-        doc.set_limits(widget, limits)
-        changed.append(f"limits={list(limits)}")
-
-    new_desc = item.get("new_description")
-    if new_desc:
-        doc.set_description(widget, new_desc)
-        changed.append(f"description={new_desc}")
-
-    device = item.get("device")
-    if device:
-        slot = int(item.get("device_slot", 0))
-        doc.set(widget, f"slot{slot}.device_name", device)
-        changed.append(f"slot{slot}.device_name={device}")
-
-    for key, value in (item.get("fields") or {}).items():
-        doc.set(widget, key, value)
-        changed.append(f"{key}={value}")
-
-    return {"description": desc, "offset": hex(widget.offset), "changed": changed}
-
-
-def _pick_tag_slot(widget: Widget) -> int:
-    """选默认改哪个地址槽：优先右侧（输入/显示用），其次是 0 号。"""
-    for slot in (3, 4, 5):
-        if widget.slots[slot].tag_name or widget.slots[slot].address_str not in ("", "0"):
-            return slot
-    if widget.slots[0].address_str:
-        return 0
-    return 3
-
-
-def tool_set(args: dict) -> dict:
+def tool_set(args: dict[str, Any]) -> dict[str, Any]:
     doc = _doc(args.get("file"))
     items = args.get("items") or []
     if not items:
@@ -167,19 +349,29 @@ def tool_set(args: dict) -> dict:
     return {"updated_widgets": len(results), "updated_fields": total, "details": results}
 
 
-def tool_apply_csv(args: dict) -> dict:
+def tool_apply_csv(args: dict[str, Any]) -> dict[str, Any]:
     doc = _doc(args.get("file"))
     path = args["csv_path"]
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
     items = []
     for row in rows:
-        item: dict = {"description": (row.get("描述") or row.get("description") or "").strip()}
-        if not item["description"]:
+        item: dict[str, Any] = {}
+        off = (row.get("offset") or row.get("偏移") or "").strip()
+        desc = (row.get("描述") or row.get("description") or "").strip()
+        if off:
+            item["offset"] = off
+        elif desc:
+            item["description"] = desc
+        else:
             continue
+        if row.get("西门子地址") or row.get("siemens_address"):
+            item["siemens_address"] = (row.get("西门子地址") or row.get("siemens_address") or "").strip()
         tag = (row.get("标签") or row.get("新标签") or row.get("tag") or "").strip()
         if tag:
             item["tag"] = tag
+        if row.get("设备") or row.get("device"):
+            item["device"] = (row.get("设备") or row.get("device") or "").strip()
         limits = [(row.get(k) or "").strip() for k in ("设备下限", "设备上限", "输入下限", "输入上限")]
         if all(limits):
             item["limits"] = [float(x) for x in limits]
@@ -189,20 +381,20 @@ def tool_apply_csv(args: dict) -> dict:
         items.append(item)
     if not items:
         raise DocumentError("CSV 里没有有效行")
-    return tool_set({"items": items})
+    return tool_set({"file": args.get("file"), "items": items})
 
 
-def tool_save(args: dict) -> dict:
+def tool_save(args: dict[str, Any]) -> dict[str, Any]:
     doc = _doc(args.get("file"))
     out_path = args.get("out_path")
     if not out_path:
         raise DocumentError("需要 out_path（建议另存为新文件名，不要覆盖原工程）")
-    if Path(out_path).resolve() == Path(_CURRENT or "").resolve():
+    if Path(out_path).resolve() == Path(args.get("file") or _CURRENT or "").resolve():
         raise DocumentError("拒绝覆盖原文件，请另存为新文件名")
     return doc.save(out_path)
 
 
-def tool_verify(args: dict) -> dict:
+def tool_verify(args: dict[str, Any]) -> dict[str, Any]:
     path = args["file"]
     with open(path, "rb") as f:
         raw = f.read()
@@ -217,33 +409,89 @@ def tool_verify(args: dict) -> dict:
     }
 
 
-TOOLS = {
+TOOLS: dict[str, dict[str, Any]] = {
     "hmi_open": {
         "fn": tool_open,
-        "description": "打开威纶通 EasyBuilder Pro 工程（.cmtp/.emtp），返回容器信息。file 为绝对路径。",
+        "description": "打开威纶通 EasyBuilder Pro 工程（.cmtp/.emtp），返回容器信息与窗口数量。",
         "schema": {
             "type": "object",
             "properties": {"file": {"type": "string", "description": "工程文件绝对路径"}},
             "required": ["file"],
         },
     },
+    "hmi_list_windows": {
+        "fn": tool_list_windows,
+        "description": "列出工程中所有窗口页面的标题与偏移，可按 keyword 过滤。",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "工程路径，省略则用已打开的工程"},
+                "keyword": {"type": "string", "description": "窗口标题关键字过滤"},
+            },
+        },
+    },
+    "hmi_inspect_window": {
+        "fn": tool_inspect_window,
+        "description": "提取指定窗口的完整空间语义地图：所有文字说明、指示灯/按钮/数值元件坐标、自身文字、各状态颜色（如黄=故障/绿红=运行）、当前绑定地址（含西门子格式）以及上下左右最近的邻近文字。",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "工程路径，省略则用已打开的工程"},
+                "window": {"type": "string", "description": "窗口标题（支持精确或唯一子串）"},
+                "part_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选，只返回指定类型码，如 ['0x17', '0x19', '0x1B']",
+                },
+                "include_colors": {"type": "boolean", "description": "是否解析图片库提取各状态颜色，默认 true"},
+                "include_texts": {"type": "boolean", "description": "是否在顶层一并返回全部文字元件，默认 true"},
+            },
+            "required": ["window"],
+        },
+    },
+    "hmi_list_embedded_tags": {
+        "fn": tool_list_embedded_tags,
+        "description": "直接从 CMTP 工程文件内嵌数据中读取已导入的 TIA UDT 与 DB 标签结构。",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "工程路径，省略则用已打开的工程"},
+                "keyword": {"type": "string", "description": "可选关键字，按 UDT/DB 名、成员名或注释过滤"},
+            },
+        },
+    },
+    "hmi_lookup_io": {
+        "fn": tool_lookup_io,
+        "description": "读取并检索外部 IO 表或变量表（支持 .xlsx / .csv / .json），自动将西门子地址转换为威纶通 reg_type + address。",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "io_file": {"type": "string", "description": "IO 表或变量表绝对路径（.xlsx / .csv / .json）"},
+                "query": {"type": "string", "description": "空格分隔的检索关键词（AND 匹配），留空则返回表摘要"},
+                "sheet": {"type": "string", "description": "可选，仅搜索指定工作表名"},
+                "area": {"type": "string", "description": "可选，按地址区过滤（I / Q / M / DBnBit / DBn）"},
+                "limit": {"type": "integer", "description": "最多返回条数，默认 40"},
+            },
+            "required": ["io_file"],
+        },
+    },
     "hmi_find_widgets": {
         "fn": tool_find,
-        "description": "按控件描述（支持部分文字）或标签/地址查找控件，返回类型、各地址槽、范围上下限与可改字段。",
+        "description": "按控件描述（支持部分文字）或标签/地址查找控件，返回偏移、类型、坐标、标签文字、各地址槽与可改字段。",
         "schema": {
             "type": "object",
             "properties": {
                 "file": {"type": "string", "description": "工程路径，省略则用已打开的工程"},
                 "description": {"type": "string", "description": "控件描述（可只给一部分）"},
                 "tag": {"type": "string", "description": "按标签/地址反查"},
-                "part_type": {"type": "string", "description": "控件类型码，如 0x1D(数值输入) 0x1E(数值显示)"},
+                "part_type": {"type": "string", "description": "控件类型码，如 0x17(位指示灯) 0x19(位开关) 0x1B(交替开关) 0x1D(数值输入)"},
                 "limit": {"type": "integer", "description": "最多返回数量，默认 100"},
             },
         },
     },
     "hmi_set_widgets": {
         "fn": tool_set,
-        "description": "批量修改控件字段：标签地址(tag)、范围上下限(limits=[设备下限,设备上限,输入下限,输入上限])、描述(new_description)、设备名(device)，或任意字段(fields)。",
+        "description": "批量修改控件字段：支持按 offset（推荐，来自 hmi_inspect_window）或 description 定位；可直接传 siemens_address（如 Q50.2 / I50.6 / DB200.DBX102.3）、tag（符号标签）、device、slots（多槽同时改）、limits、new_description 或任意 fields。",
         "schema": {
             "type": "object",
             "properties": {
@@ -254,17 +502,26 @@ TOOLS = {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "description": {"type": "string"},
+                            "offset": {"type": "string", "description": "控件偏移（如 '0xA30D2D'），优先于 description"},
+                            "description": {"type": "string", "description": "控件描述（无 offset 时使用）"},
                             "index": {"type": "integer", "description": "同描述命中多个时指定第几个"},
-                            "slot": {"type": "integer", "description": "改哪个地址槽（0-5），默认自动"},
-                            "tag": {"type": "string", "description": "新的标签/地址"},
+                            "slot": {"type": "integer", "description": "改哪个地址槽（0-5），默认自动选择"},
+                            "siemens_address": {"type": "string", "description": "西门子绝对地址（如 I50.6 / Q24.2 / M12.3 / DB200.DBX102.3），自动转 reg_type+address"},
+                            "area": {"type": "string", "description": "威纶通地址区名（I / Q / M / DBnBit / DBn 等）"},
+                            "reg_type": {"type": "integer", "description": "原始 reg_type 字节值"},
+                            "address": {"type": "string", "description": "威纶通原始地址串"},
+                            "tag": {"type": "string", "description": "西门子/PLC 符号标签名"},
+                            "device": {"type": "string", "description": "PLC 设备名"},
+                            "device_slot": {"type": "integer", "description": "设备名槽位（默认同 slot）"},
+                            "slots": {
+                                "type": "array",
+                                "description": "同时修改多个槽位（例如交替开关 TS 同时改读槽 0 和写槽 1）",
+                                "items": {"type": "object"},
+                            },
                             "limits": {"type": "array", "items": {"type": "number"}},
                             "new_description": {"type": "string"},
-                            "device": {"type": "string"},
-                            "device_slot": {"type": "integer"},
-                            "fields": {"type": "object", "description": "任意字段名 -> 值"},
+                            "fields": {"type": "object", "description": "任意字段名 -> 值（如 label0, label1, rect.left 等）"},
                         },
-                        "required": ["description"],
                     },
                 },
             },
@@ -273,7 +530,7 @@ TOOLS = {
     },
     "hmi_apply_csv": {
         "fn": tool_apply_csv,
-        "description": "按 CSV 批量改。列名：描述,标签,设备下限,设备上限,输入下限,输入上限,新描述（缺列可省）。",
+        "description": "按 CSV 批量改。列名支持：offset/描述, 西门子地址/标签, 设备, 设备下限, 设备上限, 输入下限, 输入上限, 新描述。",
         "schema": {
             "type": "object",
             "properties": {
@@ -285,7 +542,7 @@ TOOLS = {
     },
     "hmi_save": {
         "fn": tool_save,
-        "description": "把当前修改保存为新工程文件，写盘前自动逐字段校验；不允许覆盖原文件。",
+        "description": "把当前修改保存为新工程文件，写盘前自动逐字段回读校验；禁止覆盖原文件。",
         "schema": {
             "type": "object",
             "properties": {
@@ -308,24 +565,29 @@ TOOLS = {
 
 
 # --------------------------------------------------------------------------
-# stdio JSON-RPC
+# stdio JSON-RPC（自动兼容换行分隔与 Content-Length 两种帧格式）
 # --------------------------------------------------------------------------
 
 
-def _send(payload: dict) -> None:
+def _send(payload: dict[str, Any]) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     out = sys.stdout.buffer
-    out.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
-    out.write(body)
+    if _USE_CONTENT_LENGTH:
+        out.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
+        out.write(body)
+    else:
+        out.write(body + b"\n")
     out.flush()
 
 
-def _read() -> dict | None:
+def _read() -> dict[str, Any] | None:
+    global _USE_CONTENT_LENGTH
     stream = sys.stdin.buffer
     line = stream.readline()
     if not line:
         return None
     if line.lower().startswith(b"content-length:"):
+        _USE_CONTENT_LENGTH = True
         length = int(line.split(b":", 1)[1].strip())
         while True:
             header = stream.readline()
@@ -337,11 +599,11 @@ def _read() -> dict | None:
     return json.loads(text) if text else None
 
 
-def _result(msg_id, result: dict) -> dict:
+def _result(msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
 
-def _error(msg_id, code: int, message: str) -> dict:
+def _error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
 
 
@@ -349,7 +611,7 @@ def main() -> int:
     while True:
         try:
             msg = _read()
-        except Exception as exc:  # 帧损坏
+        except Exception as exc:
             _send(_error(None, -32700, f"解析失败: {exc}"))
             continue
         if msg is None:
@@ -360,8 +622,9 @@ def main() -> int:
 
         try:
             if method == "initialize":
+                req_ver = params.get("protocolVersion") or PROTOCOL_VERSION
                 _send(_result(msg_id, {
-                    "protocolVersion": PROTOCOL_VERSION,
+                    "protocolVersion": req_ver,
                     "capabilities": {"tools": {}},
                     "serverInfo": SERVER_INFO,
                 }))
@@ -387,14 +650,14 @@ def main() -> int:
                     data = spec["fn"](args)
                     text = json.dumps(data, ensure_ascii=False, indent=2)
                     _send(_result(msg_id, {"content": [{"type": "text", "text": text}], "isError": False}))
-                except (DocumentError, KeyError, ValueError) as exc:
+                except (DocumentError, KeyError, ValueError, OSError) as exc:
                     _send(_result(msg_id, {
                         "content": [{"type": "text", "text": f"错误: {exc}"}],
                         "isError": True,
                     }))
             elif msg_id is not None:
                 _send(_error(msg_id, -32601, f"未知方法: {method}"))
-        except Exception as exc:  # 兜底，避免服务进程退出
+        except Exception as exc:
             if msg_id is not None:
                 _send(_error(msg_id, -32603, f"内部错误: {type(exc).__name__}: {exc}"))
 

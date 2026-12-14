@@ -18,7 +18,7 @@ from dataclasses import dataclass, field as dc_field
 from typing import Any
 
 from .carchive import CArchiveError, Reader
-from .fields import CODEC_CSTRINGW, CODEC_F64X4, CODEC_I32, CODEC_U8, CODEC_WSTRING, Field
+from .fields import CODEC_CSTRINGW, CODEC_F64X4, CODEC_I32, CODEC_U8, CODEC_U32, CODEC_WSTRING, Field
 
 # ---- CPartObject 控件类型码 ----
 PART_TEXT = 0x15
@@ -126,6 +126,12 @@ class FieldReader:
         start = self.ar.pos
         value = self.ar.read_u8()
         self.fields.append(Field(self.prefix + name, start, self.ar.pos, CODEC_U8, value))
+        return value
+
+    def u32(self, name: str) -> int:
+        start = self.ar.pos
+        value = self.ar.read_u32()
+        self.fields.append(Field(self.prefix + name, start, self.ar.pos, CODEC_U32, value))
         return value
 
     def i32(self, name: str) -> int:
@@ -362,8 +368,11 @@ class CBaseObjectData:
     aux_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
     rect: tuple[int, int, int, int] = (0, 0, 100, 40)
     fill_lock_flags: int = 1
+    state_colors: list[tuple[int, int]] = dc_field(default_factory=list)
     marker_or_col212: int = 0xFFFFFFFF
     state_labels: list[StateLabel] = dc_field(default_factory=list)
+    pic_guid: bytes = b""
+    pic_index: int = 0
 
     @classmethod
     def read_from(cls, fr: FieldReader, use_label_lib: int = 0) -> "CBaseObjectData":
@@ -382,9 +391,10 @@ class CBaseObjectData:
             fr.i32("rect.bottom"),
         )
         inst.fill_lock_flags = ar.read_u8()
-        for _ in range(3):  # state_colors
-            ar.read_u32()
-            ar.read_u32()
+        for _ in range(3):  # state_colors (BGR COLORREF pairs)
+            c1 = ar.read_u32()
+            c2 = ar.read_u32()
+            inst.state_colors.append((c1, c2))
         inst.marker_or_col212 = ar.read_u32()
         for _ in range(3):  # patterns
             ar.read_u8()
@@ -400,8 +410,8 @@ class CBaseObjectData:
             ar.read_bytes(min(256, mult * inst.state_count) * 8)
 
         # 第 14 步: state_labels
-        for _ in range(state_label_count(inst.obj_type, inst.state_count)):
-            text = ar.read_cstring()
+        for idx in range(state_label_count(inst.obj_type, inst.state_count)):
+            text = fr.cstring(f"label{idx}")
             font_name = ar.read_cstring()
             fsize = ar.read_u8()
             lx = ar.read_i32()
@@ -422,8 +432,8 @@ class CBaseObjectData:
             ar.read_bytes(3)
 
         # 第 17 步: 图片组句柄
-        ar.read_guid()
-        ar.read_u32()
+        inst.pic_guid = ar.read_guid()
+        inst.pic_index = ar.read_u32()
 
         # 第 18 步: shape_params
         ar.read_bytes(16)
@@ -662,11 +672,11 @@ class CPartObject(CObjectBase):
             ar.read_u32()
 
         for i in range(3):
-            self.slots[i].reg_type = ar.read_u8()
+            self.slots[i].reg_type = fr.u8(f"slot{i}.reg_type")
         for i in range(3):
             self.slots[i].address_str = fr.cstring(f"slot{i}.address")
         for i in range(3):
-            self.slots[i].data_width = ar.read_u8()
+            self.slots[i].data_width = fr.u8(f"slot{i}.data_width")
         for i in range(3):
             self.slots[i].addr_aux = ar.read_u8()
 
@@ -681,13 +691,13 @@ class CPartObject(CObjectBase):
         self.label_lib_name = ar.read_cstring()
 
         for i in range(3):
-            self.slots[i].tag_type = ar.read_u32()
+            self.slots[i].tag_type = fr.u32(f"slot{i}.tag_type")
         for i in range(3):
             self.slots[i].tag_name = fr.cstring(f"slot{i}.tag")
 
         ar.read_bytes(12)
         for i in range(5):
-            self.slots[i].user_flag = ar.read_u8()
+            self.slots[i].user_flag = fr.u8(f"slot{i}.user_flag")
             self.slots[i].index_reg = ar.read_u8()
 
         ar.read_u8()  # security_touch[0]
@@ -759,10 +769,10 @@ class CPartObject(CObjectBase):
             ar.read_f64()
             ar.read_f64()
             self.slots[3].device_name = fr.cstring("slot3.device_name")
-            self.slots[3].reg_type = ar.read_u8()
+            self.slots[3].reg_type = fr.u8("slot3.reg_type")
             self.slots[3].address_str = fr.cstring("slot3.address")
-            self.slots[3].data_width = ar.read_u8()
-            self.slots[3].tag_type = ar.read_u32()
+            self.slots[3].data_width = fr.u8("slot3.data_width")
+            self.slots[3].tag_type = fr.u32("slot3.tag_type")
             self.slots[3].tag_name = fr.cstring("slot3.tag")
             ar.read_u16()
             wf = ar.read_u16()
@@ -809,29 +819,29 @@ class CPartObject(CObjectBase):
             tp["int_digits"] = fr.u8("int_digits")
             tp["frac_digits"] = fr.u8("frac_digits")
             tp["limits"] = fr.f64x4("limits")
-            self.slots[3].reg_type = ar.read_u8()
+            self.slots[3].reg_type = fr.u8("slot3.reg_type")
             self.slots[3].address_str = fr.cstring("slot3.address")
-            self.slots[3].data_width = ar.read_u8()
+            self.slots[3].data_width = fr.u8("slot3.data_width")
             self.slots[3].addr_aux = ar.read_u8()
-            self.slots[3].tag_type = ar.read_u32()
+            self.slots[3].tag_type = fr.u32("slot3.tag_type")
             self.slots[3].tag_name = fr.cstring("slot3.tag")
             ar.read_bytes(3)
             ar.read_u32()
             self.slots[3].device_name = fr.cstring("slot3.device_name")
             self.slots[4].device_name = fr.cstring("slot4.device_name")
-            self.slots[4].reg_type = ar.read_u8()
+            self.slots[4].reg_type = fr.u8("slot4.reg_type")
             self.slots[4].address_str = fr.cstring("slot4.address")
-            self.slots[4].data_width = ar.read_u8()
+            self.slots[4].data_width = fr.u8("slot4.data_width")
             self.slots[4].addr_aux = ar.read_u8()
-            self.slots[4].tag_type = ar.read_u32()
+            self.slots[4].tag_type = fr.u32("slot4.tag_type")
             self.slots[4].tag_name = fr.cstring("slot4.tag")
             ar.read_u8()
             self.slots[5].device_name = fr.cstring("slot5.device_name")
-            self.slots[5].reg_type = ar.read_u8()
+            self.slots[5].reg_type = fr.u8("slot5.reg_type")
             self.slots[5].address_str = fr.cstring("slot5.address")
-            self.slots[5].data_width = ar.read_u8()
+            self.slots[5].data_width = fr.u8("slot5.data_width")
             self.slots[5].addr_aux = ar.read_u8()
-            self.slots[5].tag_type = ar.read_u32()
+            self.slots[5].tag_type = fr.u32("slot5.tag_type")
             self.slots[5].tag_name = fr.cstring("slot5.tag")
             self.slots[5].user_flag = ar.read_u8()
             self.slots[5].index_reg = ar.read_u8()

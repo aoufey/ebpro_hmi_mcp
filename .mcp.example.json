@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ebpro-hmi": {
+      "command": "python",
+      "args": [
+        "/path/to/ebpro-hmi-mcp/mcp_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

@@ -34,6 +34,12 @@ class Document:
     info: container.ContainerInfo
     stream: bytes
     edits: dict[int, _Edit] = dc_field(default_factory=dict)
+    _windows_cache: list[tuple[int, str]] | None = None
+
+    def list_windows(self) -> list[tuple[int, str]]:
+        if self._windows_cache is None:
+            self._windows_cache = anchor.find_windows(self.stream)
+        return self._windows_cache
 
     # ---- 加载 ----
 
@@ -60,9 +66,29 @@ class Document:
             return anchor.locate_by_tag(self.stream, self.info, tag, limit=limit)
         raise DocumentError("需要 description 或 tag 之一")
 
-    def locate_window(self, title: str, *, part_types: tuple[int, ...] | None = None) -> list[Widget]:
+    def locate_window(
+        self,
+        title: str,
+        *,
+        part_types: tuple[int, ...] | None = None,
+        include_static: bool = False,
+    ) -> list[Widget]:
         """按窗口标题定位该页内的控件（用于控件没有描述的场景）。"""
-        return anchor.locate_in_window(self.stream, self.info, title, part_types)
+        return anchor.locate_in_window(
+            self.stream,
+            self.info,
+            title,
+            part_types,
+            include_static=include_static,
+            windows=self.list_windows(),
+        )
+
+    def locate_offset(self, offset: int, *, include_static: bool = True) -> Widget:
+        """按类型字节偏移直接解析控件。"""
+        w = anchor.parse_at(self.stream, self.info, offset, include_static=include_static)
+        if w is None:
+            raise DocumentError(f"无法在偏移 0x{offset:X} 解析控件")
+        return w
 
     # ---- 改写 ----
 
@@ -136,7 +162,7 @@ class Document:
                 # 控件没有描述：按"原偏移 + 累计位移"重新解析
                 target = None
                 for shift in (0, -2, 2, -4, 4, -8, 8, -16, 16):
-                    candidate = anchor.parse_at(new_stream, self.info, offset + cum + shift)
+                    candidate = anchor.parse_at(new_stream, self.info, offset + cum + shift, include_static=True)
                     if candidate is not None:
                         target = candidate
                         break
