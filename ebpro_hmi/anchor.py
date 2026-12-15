@@ -56,6 +56,7 @@ class Widget:
     pic_guid: bytes = b""
     pic_index: int = 0
     state_count: int = 0
+    end_offset: int = 0
 
     @property
     def type_name(self) -> str:
@@ -104,6 +105,7 @@ def _parse_part(
     fr = FieldReader(ar, part.fields, "")
     try:
         part.read_from(fr, "")
+        part.span = (type_offset, ar.pos)
     except (CArchiveError, IndexError, ValueError):
         # 允许在 base data / 尾段失败：公共头与类型体已经读完，字段跨度有效
         if "limits" not in part.type_params and part.part_type not in (
@@ -344,6 +346,8 @@ def _make_widget(part: CPartObject, offset: int, stream: bytes | None = None) ->
         pic_guid=base.pic_guid if base is not None else b"",
         pic_index=base.pic_index if base is not None else 0,
         state_count=base.state_count if base is not None else 0,
+        end_offset=part.span[1] if part.span[1] > offset else 0,
+        parsed_fully=part.span[1] > offset,
     )
 
 
@@ -543,3 +547,34 @@ def find(
             continue
         out.append(w)
     return out
+
+
+def parse_window_layer0(stream: bytes, title_data_off: int) -> tuple[int, int, int, int]:
+    """解析窗口头与第 0 层头，返回 (layer_count, obj_count_off, obj_count, first_obj_off)。"""
+    n = stream[title_data_off - 1]
+    cur = title_data_off + n * 2 + 18  # width(4) + height(4) + attrs(10)
+    layer_count = int.from_bytes(stream[cur : cur + 4], "little")
+    cur += 4
+    cur += 2 + 16  # layer_flags(2) + layer_guid(16)
+    name_len = int.from_bytes(stream[cur : cur + 2], "little")
+    cur += 2 + name_len
+    obj_count_off = cur
+    obj_count = int.from_bytes(stream[cur : cur + 4], "little")
+    first_obj_off = cur + 4
+    return layer_count, obj_count_off, obj_count, first_obj_off
+
+
+_MFC_CLASS_REG_RE = re.compile(rb"\xff\xff.{2}(.{2})(C[A-Za-z0-9_]{3,40})", re.DOTALL)
+
+
+def find_class_registrations_between(stream: bytes, start: int, end: int) -> list[tuple[int, str]]:
+    """检查 [start, end) 区间内是否存在新的 MFC CRuntimeClass (0xFFFF) 首次登记。"""
+    if end <= start:
+        return []
+    hits: list[tuple[int, str]] = []
+    for m in _MFC_CLASS_REG_RE.finditer(stream[start:end]):
+        nlen = int.from_bytes(m.group(1), "little")
+        name = m.group(2)[:nlen]
+        if len(name) == nlen and all(32 <= b < 127 for b in name):
+            hits.append((start + m.start(), name.decode("ascii")))
+    return hits

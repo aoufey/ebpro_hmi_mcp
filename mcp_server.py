@@ -32,7 +32,7 @@ from ebpro_hmi.io_table import (  # noqa: E402
 )
 from ebpro_hmi.spatial import build_window_layout  # noqa: E402
 
-SERVER_INFO = {"name": "ebpro-hmi", "version": "0.3.0"}
+SERVER_INFO = {"name": "ebpro-hmi", "version": "0.4.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 _SESSIONS: dict[str, Document] = {}
@@ -199,9 +199,25 @@ def _apply_item(doc: Document, item: dict[str, Any]) -> dict[str, Any]:
         doc.set_limits(widget, item["limits"])
         changed.append(f"limits={list(item['limits'])}")
 
+    if item.get("text") is not None or item.get("labels") is not None:
+        changed.extend(doc.set_text(widget, text=item.get("text"), labels=item.get("labels")))
+
     if item.get("new_description") is not None:
         doc.set_description(widget, str(item["new_description"]))
         changed.append(f"description={item['new_description']}")
+
+    if any(item.get(k) is not None for k in ("left", "top", "width", "height")):
+        changed.extend(
+            doc.set_widget_rect(
+                widget,
+                left=item.get("left"),
+                top=item.get("top"),
+                width=item.get("width"),
+                height=item.get("height"),
+            )
+        )
+    if item.get("dx") is not None or item.get("dy") is not None:
+        changed.extend(doc.move_widget(widget, int(item.get("dx", 0)), int(item.get("dy", 0))))
 
     for key, value in (item.get("fields") or {}).items():
         doc.set(widget, key, value)
@@ -378,10 +394,187 @@ def tool_apply_csv(args: dict[str, Any]) -> dict[str, Any]:
         new_desc = (row.get("新描述") or "").strip()
         if new_desc:
             item["new_description"] = new_desc
+        new_text = (row.get("文本") or row.get("新文本") or row.get("text") or "").strip()
+        if new_text:
+            item["text"] = new_text
         items.append(item)
     if not items:
         raise DocumentError("CSV 里没有有效行")
     return tool_set({"file": args.get("file"), "items": items})
+
+
+def _widget_bbox(doc: Document, widget: Widget) -> tuple[int, int, int, int]:
+    return (
+        int(doc._current_val(widget, "rect.left")),
+        int(doc._current_val(widget, "rect.top")),
+        int(doc._current_val(widget, "rect.right")),
+        int(doc._current_val(widget, "rect.bottom")),
+    )
+
+
+def _group_bbox(doc: Document, group: list[Widget]) -> tuple[int, int, int, int]:
+    boxes = [_widget_bbox(doc, w) for w in group]
+    return (
+        min(b[0] for b in boxes),
+        min(b[1] for b in boxes),
+        max(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    )
+
+
+def tool_arrange(args: dict[str, Any]) -> dict[str, Any]:
+    """对齐、等距分布、按顺序网格重排控件或控件组（文字坐标自动跟随平移）。"""
+    doc = _doc(args.get("file"))
+    mode = (args.get("mode") or "align").strip().lower()
+
+    raw_groups = args.get("groups")
+    raw_offsets = args.get("offsets")
+    if raw_groups:
+        groups = [
+            [doc.locate_offset(int(str(o), 0), include_static=True) for o in g]
+            for g in raw_groups
+            if g
+        ]
+    elif raw_offsets:
+        groups = [[doc.locate_offset(int(str(o), 0), include_static=True)] for o in raw_offsets]
+    else:
+        raise DocumentError("需要提供 offsets 或 groups")
+
+    if not groups:
+        raise DocumentError("没有可排版的控件")
+
+    bboxes = [_group_bbox(doc, g) for g in groups]
+    moves: list[tuple[int, int]] = [(0, 0)] * len(groups)
+
+    if mode == "align":
+        align = (args.get("align") or "left").strip().lower()
+        target = args.get("target")
+        if align == "left":
+            ref = int(target) if target is not None else min(b[0] for b in bboxes)
+            moves = [(ref - b[0], 0) for b in bboxes]
+        elif align == "right":
+            ref = int(target) if target is not None else max(b[2] for b in bboxes)
+            moves = [(ref - b[2], 0) for b in bboxes]
+        elif align == "top":
+            ref = int(target) if target is not None else min(b[1] for b in bboxes)
+            moves = [(0, ref - b[1]) for b in bboxes]
+        elif align == "bottom":
+            ref = int(target) if target is not None else max(b[3] for b in bboxes)
+            moves = [(0, ref - b[3]) for b in bboxes]
+        elif align == "center_x":
+            ref = int(target) if target is not None else (bboxes[0][0] + bboxes[0][2]) // 2
+            moves = [(ref - (b[0] + b[2]) // 2, 0) for b in bboxes]
+        elif align == "center_y":
+            ref = int(target) if target is not None else (bboxes[0][1] + bboxes[0][3]) // 2
+            moves = [(0, ref - (b[1] + b[3]) // 2) for b in bboxes]
+        else:
+            raise DocumentError(f"未知 align 模式: {align!r}（支持 left/right/top/bottom/center_x/center_y）")
+
+    elif mode == "distribute":
+        axis = (args.get("axis") or "vertical").strip().lower()
+        gap = args.get("gap")
+        step = args.get("step")
+        if axis == "vertical":
+            cur_y = int(args["start_y"]) if args.get("start_y") is not None else bboxes[0][1]
+            if step is not None:
+                s = int(step)
+                moves = [(0, (cur_y + i * s) - b[1]) for i, b in enumerate(bboxes)]
+            elif gap is not None:
+                g = int(gap)
+                y = cur_y
+                moves = []
+                for b in bboxes:
+                    moves.append((0, y - b[1]))
+                    y += (b[3] - b[1]) + g
+            elif len(bboxes) >= 2:
+                total_h = sum(b[3] - b[1] for b in bboxes)
+                span = bboxes[-1][3] - bboxes[0][1]
+                auto_gap = (span - total_h) / (len(bboxes) - 1)
+                y = float(bboxes[0][1])
+                moves = []
+                for b in bboxes:
+                    moves.append((0, round(y) - b[1]))
+                    y += (b[3] - b[1]) + auto_gap
+        elif axis == "horizontal":
+            cur_x = int(args["start_x"]) if args.get("start_x") is not None else bboxes[0][0]
+            if step is not None:
+                s = int(step)
+                moves = [((cur_x + i * s) - b[0], 0) for i, b in enumerate(bboxes)]
+            elif gap is not None:
+                g = int(gap)
+                x = cur_x
+                moves = []
+                for b in bboxes:
+                    moves.append((x - b[0], 0))
+                    x += (b[2] - b[0]) + g
+            elif len(bboxes) >= 2:
+                total_w = sum(b[2] - b[0] for b in bboxes)
+                span = bboxes[-1][2] - bboxes[0][0]
+                auto_gap = (span - total_w) / (len(bboxes) - 1)
+                x = float(bboxes[0][0])
+                moves = []
+                for b in bboxes:
+                    moves.append((round(x) - b[0], 0))
+                    x += (b[2] - b[0]) + auto_gap
+        else:
+            raise DocumentError(f"未知 axis: {axis!r}（支持 vertical/horizontal）")
+
+    elif mode == "grid":
+        cols = max(1, int(args.get("columns", 1)))
+        start_x = int(args["start_x"]) if args.get("start_x") is not None else min(b[0] for b in bboxes)
+        start_y = int(args["start_y"]) if args.get("start_y") is not None else min(b[1] for b in bboxes)
+        max_w = max(b[2] - b[0] for b in bboxes)
+        max_h = max(b[3] - b[1] for b in bboxes)
+        col_step = int(args["col_step"]) if args.get("col_step") is not None else max_w + int(args.get("col_gap", 16))
+        row_step = int(args["row_step"]) if args.get("row_step") is not None else max_h + int(args.get("row_gap", 12))
+        fill_order = (args.get("fill_order") or "row").strip().lower()
+        rows_per_col = max(1, (len(bboxes) + cols - 1) // cols)
+
+        moves = []
+        for idx, b in enumerate(bboxes):
+            if fill_order == "col":
+                c = idx // rows_per_col
+                r = idx % rows_per_col
+            else:
+                r = idx // cols
+                c = idx % cols
+            tx = start_x + c * col_step
+            ty = start_y + r * row_step
+            moves.append((tx - b[0], ty - b[1]))
+    else:
+        raise DocumentError(f"未知 mode: {mode!r}（支持 align/distribute/grid）")
+
+    details = []
+    moved_widgets = 0
+    for grp_idx, (grp, (dx, dy)) in enumerate(zip(groups, moves)):
+        if dx == 0 and dy == 0:
+            continue
+        for w in grp:
+            doc.move_widget(w, dx, dy)
+            moved_widgets += 1
+        nb = _group_bbox(doc, grp)
+        details.append({
+            "group_index": grp_idx,
+            "offsets": [hex(w.offset) for w in grp],
+            "dx": dx,
+            "dy": dy,
+            "new_bbox": list(nb),
+        })
+
+    return {
+        "mode": mode,
+        "group_count": len(groups),
+        "moved_widgets": moved_widgets,
+        "details": details,
+    }
+
+
+def tool_move_to_window(args: dict[str, Any]) -> dict[str, Any]:
+    doc = _doc(args.get("file"))
+    raw_offsets = args.get("offsets") or []
+    offsets = [int(str(o), 0) for o in raw_offsets]
+    target_window = args["target_window"]
+    return doc.move_widgets_to_window(offsets, target_window)
 
 
 def tool_save(args: dict[str, Any]) -> dict[str, Any]:
@@ -491,7 +684,7 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "hmi_set_widgets": {
         "fn": tool_set,
-        "description": "批量修改控件字段：支持按 offset（推荐，来自 hmi_inspect_window）或 description 定位；可直接传 siemens_address（如 Q50.2 / I50.6 / DB200.DBX102.3）、tag（符号标签）、device、slots（多槽同时改）、limits、new_description 或任意 fields。",
+        "description": "批量修改控件字段：支持按 offset（推荐，来自 hmi_inspect_window）或 description 定位；可直接修改 text/labels（文本框与按钮/指示灯文字）、siemens_address（如 Q50.2 / I50.6 / DB200.DBX102.3）、tag（符号标签）、device、slots（多槽同时改）、dx/dy/left/top/width/height（位置与尺寸，文字坐标自动联动）、limits、new_description 或任意 fields。",
         "schema": {
             "type": "object",
             "properties": {
@@ -505,6 +698,8 @@ TOOLS: dict[str, dict[str, Any]] = {
                             "offset": {"type": "string", "description": "控件偏移（如 '0xA30D2D'），优先于 description"},
                             "description": {"type": "string", "description": "控件描述（无 offset 时使用）"},
                             "index": {"type": "integer", "description": "同描述命中多个时指定第几个"},
+                            "text": {"type": "string", "description": "修改显示文字（文本框 0x15 改 label0；多状态按钮/指示灯自动同步所有非空状态标签）"},
+                            "labels": {"type": "array", "items": {"type": "string"}, "description": "按状态分别设置 label0, label1, ..."},
                             "slot": {"type": "integer", "description": "改哪个地址槽（0-5），默认自动选择"},
                             "siemens_address": {"type": "string", "description": "西门子绝对地址（如 I50.6 / Q24.2 / M12.3 / DB200.DBX102.3），自动转 reg_type+address"},
                             "area": {"type": "string", "description": "威纶通地址区名（I / Q / M / DBnBit / DBn 等）"},
@@ -518,6 +713,12 @@ TOOLS: dict[str, dict[str, Any]] = {
                                 "description": "同时修改多个槽位（例如交替开关 TS 同时改读槽 0 和写槽 1）",
                                 "items": {"type": "object"},
                             },
+                            "dx": {"type": "integer", "description": "相对水平平移像素（自动联动文字坐标）"},
+                            "dy": {"type": "integer", "description": "相对垂直平移像素（自动联动文字坐标）"},
+                            "left": {"type": "integer", "description": "绝对左边界坐标（自动联动文字坐标）"},
+                            "top": {"type": "integer", "description": "绝对上边界坐标（自动联动文字坐标）"},
+                            "width": {"type": "integer", "description": "新宽度（像素）"},
+                            "height": {"type": "integer", "description": "新高度（像素）"},
                             "limits": {"type": "array", "items": {"type": "number"}},
                             "new_description": {"type": "string"},
                             "fields": {"type": "object", "description": "任意字段名 -> 值（如 label0, label1, rect.left 等）"},
@@ -528,9 +729,53 @@ TOOLS: dict[str, dict[str, Any]] = {
             "required": ["items"],
         },
     },
+    "hmi_arrange_widgets": {
+        "fn": tool_arrange,
+        "description": "对控件或控件组（如每组=[文本框, 指示灯, 按钮]）执行对齐（align）、等距分布（distribute）或按给定顺序网格重排（grid），自动联动平移所有文字坐标。",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "工程路径，省略则用已打开工程"},
+                "mode": {"type": "string", "enum": ["align", "distribute", "grid"], "description": "排版模式：align(对齐) / distribute(等距分布) / grid(按顺序网格重排)"},
+                "offsets": {"type": "array", "items": {"type": "string"}, "description": "单个控件 offset 列表（按目标顺序排列）"},
+                "groups": {
+                    "type": "array",
+                    "description": "控件组列表，每组为一组关联控件的 offset（如 [文本框, 灯, 按钮]），组内相对位置保持不变，按给定顺序排版",
+                    "items": {"type": "array", "items": {"type": "string"}},
+                },
+                "align": {"type": "string", "enum": ["left", "right", "top", "bottom", "center_x", "center_y"], "description": "mode=align 时的对齐方式"},
+                "target": {"type": "integer", "description": "mode=align 时的目标基准坐标（省略则自动取首项或极值）"},
+                "axis": {"type": "string", "enum": ["vertical", "horizontal"], "description": "mode=distribute 时的分布方向"},
+                "gap": {"type": "integer", "description": "mode=distribute 时的净间距（像素）"},
+                "step": {"type": "integer", "description": "mode=distribute 时的固定步距（像素）"},
+                "columns": {"type": "integer", "description": "mode=grid 时的列数（默认 1，即单列纵向排列）"},
+                "start_x": {"type": "integer", "description": "起始 X 坐标（省略则沿用当前最左坐标）"},
+                "start_y": {"type": "integer", "description": "起始 Y 坐标（省略则沿用当前最上坐标）"},
+                "col_step": {"type": "integer", "description": "mode=grid 时的列步距（像素）"},
+                "row_step": {"type": "integer", "description": "mode=grid 时的行步距（像素）"},
+                "col_gap": {"type": "integer", "description": "mode=grid 时未指定 col_step 时的列间距（默认 16）"},
+                "row_gap": {"type": "integer", "description": "mode=grid 时未指定 row_step 时的行间距（默认 12）"},
+                "fill_order": {"type": "string", "enum": ["row", "col"], "description": "mode=grid 时的填充顺序：row(先行后列，默认) / col(先列后行)"},
+            },
+            "required": ["mode"],
+        },
+    },
+    "hmi_move_widgets_to_window": {
+        "fn": tool_move_to_window,
+        "description": "将多余/暂不使用的控件从当前窗口无损迁移到指定的预留空窗口/回收窗口（保持全工程 MFC 对象总数不变，方便后续在 EBPro 中打开该预留窗口一键删除）。",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "工程路径，省略则用已打开工程"},
+                "offsets": {"type": "array", "items": {"type": "string"}, "description": "要迁移的控件 offset 列表"},
+                "target_window": {"type": "string", "description": "目标预留窗口的标题（精确或唯一子串）"},
+            },
+            "required": ["offsets", "target_window"],
+        },
+    },
     "hmi_apply_csv": {
         "fn": tool_apply_csv,
-        "description": "按 CSV 批量改。列名支持：offset/描述, 西门子地址/标签, 设备, 设备下限, 设备上限, 输入下限, 输入上限, 新描述。",
+        "description": "按 CSV 批量改。列名支持：offset/描述, 文本, 西门子地址/标签, 设备, 设备下限, 设备上限, 输入下限, 输入上限, 新描述。",
         "schema": {
             "type": "object",
             "properties": {

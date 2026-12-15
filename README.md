@@ -2,7 +2,7 @@
 
 威纶通 EasyBuilder Pro 工程（`.cmtp` / `.emtp`）编辑 MCP 服务，基于 [langsisi/ebpro_hmi_mcp](https://github.com/langsisi/ebpro_hmi_mcp) 二次开发。
 
-本分支在原项目基础上新增了**画面空间语义提取**、**指示灯颜色解码**、**CMTP 内嵌 TIA 标签库直读**、**外部 Excel/CSV/JSON IO 表直读与西门子地址自动换算**，以及**按 `offset` 批量改写（绝对地址 + 符号标签 + 多槽位）**，可直接让 AI 理解画面布局并自动完成 HMI 控件配点与批量修改。
+本分支在原项目基础上新增了**画面空间语义提取**、**指示灯颜色解码**、**CMTP 内嵌 TIA 标签库直读**、**外部 Excel/CSV/JSON IO 表直读与西门子地址自动换算**、**文本框与按钮文字批量改写**、**控件/控件组对齐与按序重排**，以及**多余控件无损迁移至预留空窗口**，支持在“工程 1 模板”基础上根据新 IO 表直接改造成“工程 2”。
 
 - **纯 Python 实现，零第三方依赖**（AES-128-ECB 加解密通过 `ctypes` 调用 Windows 系统 `bcrypt.dll`）
 - **无损修改**：不重建工程结构，仅精确替换字段字节跨度，写盘前自动回读校验，严禁覆盖原文件
@@ -62,15 +62,19 @@ python tools/probe_container.py 工程.cmtp
 4. **查询 PLC 变量来源**：
    - **外部 IO 表**：`hmi_lookup_io(io_file=..., query=...)` 检索 `.xlsx` / `.csv` / `.json`，自动把西门子地址换算为威纶通 `reg_type + address`。
    - **工程内嵌 TIA 标签**：`hmi_list_embedded_tags(keyword=...)` 读取已导入到 `.cmtp` 里的 UDT / DB 结构。
-5. **确认映射表并写盘**：让 AI 先输出「控件 `offset` ↔ 原地址 ↔ 新地址/标签」对照表，确认无误后调用 `hmi_set_widgets` 批量修改，最后调用 `hmi_save` **另存为新文件**。
+5. **确认映射表并写盘**：让 AI 先输出「控件 `offset` ↔ 原文本/地址 ↔ 新文本/地址」对照表，确认无误后：
+   - 调用 `hmi_set_widgets` 批量修改文本、西门子地址或符号标签；
+   - 若新工程点位比模板页少，调用 `hmi_move_widgets_to_window` 将多余的文本框/指示灯/按钮无损迁移到预留的空窗口（后续在 EBPro 中打开该页一键删除即可）；
+   - 调用 `hmi_arrange_widgets` 按组（如 `[文本框, 指示灯, 按钮]`）重新排序并整齐对齐；
+   - 最后调用 `hmi_save` **另存为新文件**。
 
 #### 对话示例
 
-> 「打开 `D:\proj\demo.cmtp`，查看窗口 `自动线-出口置换室` 的所有指示灯和按钮，结合 `D:\proj\IO表.xlsx` 帮我把对应工位的西门子地址整理成对照表，我确认后再批量替换并另存为 `D:\proj\demo_new.cmtp`。」
+> 「打开 `D:\proj\工程1.cmtp`，参考 `D:\proj\工程2_IO表.xlsx`，把窗口 `自动线-出口置换室` 里的文本框、指示灯和按钮全部改成工程 2 的名称和西门子地址；多出来的 3 组控件移到预留窗口 `备用回收页`，剩下的按 IO 表顺序排成 2 列并左对齐，我确认对照表后再另存为 `D:\proj\工程2.cmtp`。」
 
 ---
 
-### MCP 工具一览（10 个）
+### MCP 工具一览（12 个）
 
 | 工具 | 功能 | 常用参数 |
 |------|------|----------|
@@ -81,15 +85,22 @@ python tools/probe_container.py 工程.cmtp
 | `hmi_list_embedded_tags` | 读取 `.cmtp` 内嵌的 TIA UDT 与 DB 标签结构 | `keyword`（可选过滤） |
 | `hmi_lookup_io` | 检索外部 `.xlsx`/`.csv`/`.json` IO 表，自动换算西门子地址 | `io_file`, `query`, `sheet`, `area`, `limit` |
 | `hmi_find_widgets` | 按描述或标签/地址反查控件，返回槽位与可改字段 | `description`, `tag`, `part_type`, `limit` |
-| `hmi_set_widgets` | 按 `offset`（推荐）或 `description` 批量改写控件字段 | `items`（见下方示例） |
-| `hmi_apply_csv` | 按 UTF-8 CSV 文件批量修改控件 | `csv_path` |
+| `hmi_set_widgets` | 按 `offset`（推荐）或 `description` 批量改写文本、地址、标签、位置尺寸与任意字段 | `items`（见下方示例） |
+| `hmi_arrange_widgets` | 对控件或控件组执行对齐（`align`）、等距分布（`distribute`）或按顺序网格重排（`grid`），文字坐标自动跟随 | `mode`, `offsets`/`groups`, `align`/`axis`/`columns` |
+| `hmi_move_widgets_to_window` | 将多余控件从当前窗口无损迁移到预留空窗口（保持全工程 MFC 对象总数不变，便于在 EBPro 中一键删除） | `offsets`, `target_window` |
+| `hmi_apply_csv` | 按 UTF-8 CSV 文件批量修改控件（支持改文本与地址） | `csv_path` |
 | `hmi_save` | 另存为新工程文件（写盘前自动回读校验，禁止覆盖原文件） | `out_path` |
 
-### `hmi_set_widgets` 常用传参示例
+### `hmi_set_widgets` / `hmi_arrange_widgets` / `hmi_move_widgets_to_window` 传参示例
 
 ```json
+// 1. 批量改文本框文字、按钮文字、西门子地址、多槽位与坐标
 {
   "items": [
+    {
+      "offset": "0xA130D2",
+      "text": "2号炉入口光电"
+    },
     {
       "offset": "0xA30D2D",
       "siemens_address": "I50.6",
@@ -97,6 +108,7 @@ python tools/probe_container.py 工程.cmtp
     },
     {
       "offset": "0xA31140",
+      "labels": ["停止", "运行"],
       "slots": [
         { "slot": 0, "siemens_address": "I50.7" },
         { "slot": 1, "siemens_address": "Q24.2" }
@@ -105,17 +117,35 @@ python tools/probe_container.py 工程.cmtp
     {
       "offset": "0xA32010",
       "tag": "VAR://AOvenRetain.iOvenTempOffset_Ctrl[2,1]",
-      "limits": [-100, 100, 0, 200]
-    },
-    {
-      "description": "A腔3层1区腔内控制温度补偿输入",
-      "new_description": "A腔3层1区温度补偿",
-      "fields": {
-        "int_digits": 3,
-        "frac_digits": 2
-      }
+      "limits": [-100, 100, 0, 200],
+      "dx": 20,
+      "dy": 0
     }
   ]
+}
+```
+
+```json
+// 2. 按 IO 表顺序将多组 [文本框, 指示灯, 按钮] 排成 2 列并自动对齐（文字坐标自动联动）
+{
+  "mode": "grid",
+  "groups": [
+    ["0xA130D2", "0xA135B5", "0xA13F76"],
+    ["0xA14100", "0xA1464E", "0xA14A20"]
+  ],
+  "columns": 2,
+  "start_x": 40,
+  "start_y": 80,
+  "col_step": 460,
+  "row_step": 48
+}
+```
+
+```json
+// 3. 将工程 2 用不到的多余控件无损移入预留的空窗口，方便后续在 EBPro 中一键清理
+{
+  "offsets": ["0xA1E3AF", "0xA1E720"],
+  "target_window": "备用回收页"
 }
 ```
 
@@ -207,7 +237,7 @@ python tools/set_sampling.py 工程.cmtp out\new.cmtp --位数 2 --表 "1"
 
 ```text
 ebpro-hmi-mcp/
-├── mcp_server.py              # stdio JSON-RPC MCP 服务入口（10 个工具）
+├── mcp_server.py              # stdio JSON-RPC MCP 服务入口（12 个工具）
 ├── AGENTS.md                  # AI 协同工作流与指示灯/按钮语义约定
 ├── .mcp.example.json          # MCP 客户端配置示例
 ├── ebpro_hmi/
