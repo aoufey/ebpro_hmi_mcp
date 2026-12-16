@@ -18,7 +18,7 @@ from dataclasses import dataclass, field as dc_field
 from typing import Any
 
 from .carchive import CArchiveError, Reader
-from .fields import CODEC_CSTRINGW, CODEC_F64X4, CODEC_I32, CODEC_U8, CODEC_U32, CODEC_WSTRING, Field
+from .fields import CODEC_CSTRINGW, CODEC_F64X4, CODEC_I32, CODEC_U8, CODEC_U16, CODEC_U32, CODEC_WSTRING, Field
 
 # ---- CPartObject 控件类型码 ----
 PART_TEXT = 0x15
@@ -126,6 +126,12 @@ class FieldReader:
         start = self.ar.pos
         value = self.ar.read_u8()
         self.fields.append(Field(self.prefix + name, start, self.ar.pos, CODEC_U8, value))
+        return value
+
+    def u16(self, name: str) -> int:
+        start = self.ar.pos
+        value = self.ar.read_u16()
+        self.fields.append(Field(self.prefix + name, start, self.ar.pos, CODEC_U16, value))
         return value
 
     def u32(self, name: str) -> int:
@@ -745,12 +751,12 @@ class CPartObject(CObjectBase):
             ar.read_u8()  # mode
             ar.read_cstring()  # aux_str
             if t == PART_WORD_LAMP and self.sub_modes[0] == 3:
-                for _ in range(3):
-                    fr.cstring("lsb.device_name")
-                    ar.read_u8()
-                    fr.cstring("lsb.address")
+                for k in range(3):
+                    fr.cstring(f"lsb{k}.device_name")
+                    fr.u8(f"lsb{k}.reg_type")
+                    fr.cstring(f"lsb{k}.address")
                     ar.read_u32()
-                    fr.cstring("lsb.tag")
+                    fr.cstring(f"lsb{k}.tag")
                 ar.read_bytes(2)
             if ver >= 0x1D7 and t in (PART_BIT_LAMP, PART_WORD_LAMP):
                 ar.read_u16()
@@ -913,9 +919,10 @@ class CPartObject(CObjectBase):
                     ar.read_byte_vec()
                 tp["ascii_ext"] = (av, af)
         elif t == PART_FUNCTION_KEY:
-            ar.read_u8()
-            ar.read_u8()
-            ar.read_u16()
+            fk_act = ar.read_u8()
+            fk_sub = ar.read_u8()
+            fk_win = fr.u16("fk_win")
+            tp["fk_action"] = (fk_act, fk_sub, fk_win)
             fkv = ar.read_u16()
             fkf = ar.read_u16()
             if fkf & 0x01:

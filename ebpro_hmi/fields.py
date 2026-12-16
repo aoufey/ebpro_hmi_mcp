@@ -23,6 +23,7 @@ CODEC_CSTRINGW = "cstringw"  # MFC CStringW: FF FE FF + u8/u16 字符数 + UTF-1
 CODEC_WSTRING = "wstring"  # std::wstring: u16 UTF-8 字节数 + UTF-8
 CODEC_F64X4 = "f64x4"  # 4 × f64 (范围上下限)
 CODEC_U8 = "u8"  # 单字节枚举/位数字段（资料格式、小数点位数、寄存器区码…）
+CODEC_U16 = "u16"  # 16 位无符号整数（功能键目标窗口号等）
 CODEC_U32 = "u32"  # 32 位无符号整数（tag_type 等）
 CODEC_I32 = "i32"  # 32 位有符号整数（控件坐标 / 尺寸）
 
@@ -85,6 +86,11 @@ class Field:
             if not (0 <= iv <= 255):
                 raise FieldError(f"{self.path}: 需要 0..255 的整数, 收到 {value!r}")
             return bytes([iv])
+        if self.codec == CODEC_U16:
+            iv = int(value)
+            if not (0 <= iv <= 0xFFFF):
+                raise FieldError(f"{self.path}: 需要 0..65535 的整数, 收到 {value!r}")
+            return struct.pack("<H", iv)
         if self.codec == CODEC_U32:
             iv = int(value)
             if not (0 <= iv <= 0xFFFFFFFF):
