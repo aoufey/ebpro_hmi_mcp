@@ -74,7 +74,7 @@ python tools/probe_container.py 工程.cmtp
 
 ---
 
-### MCP 工具一览（12 个）
+### MCP 工具一览（13 个）
 
 | 工具 | 功能 | 常用参数 |
 |------|------|----------|
@@ -86,6 +86,7 @@ python tools/probe_container.py 工程.cmtp
 | `hmi_lookup_io` | 检索外部 `.xlsx`/`.csv`/`.json` IO 表，自动换算西门子地址 | `io_file`, `query`, `sheet`, `area`, `limit` |
 | `hmi_find_widgets` | 按描述或标签/地址反查控件，返回槽位与可改字段 | `description`, `tag`, `part_type`, `limit` |
 | `hmi_set_widgets` | 按 `offset`（推荐）或 `description` 批量改写文本、地址、标签、位置尺寸与任意字段 | `items`（见下方示例） |
+| `hmi_clone_widgets` | 复制工程已有控件（指示灯 `0x17`/`0x18`、文本框 `0x15`、数值显示/输入 `0x1E`/`0x1D` 等）新增到当前或目标窗口，自动重定位全工程 MFC 类标签，并支持同步修改坐标/文字/地址 | `items`, `target_window` |
 | `hmi_arrange_widgets` | 对控件或控件组执行对齐（`align`）、等距分布（`distribute`）或按顺序网格重排（`grid`），文字坐标自动跟随 | `mode`, `offsets`/`groups`, `align`/`axis`/`columns` |
 | `hmi_move_widgets_to_window` | 将多余控件从当前窗口无损迁移到预留空窗口（保持全工程 MFC 对象总数不变，便于在 EBPro 中一键删除） | `offsets`, `target_window` |
 | `hmi_apply_csv` | 按 UTF-8 CSV 文件批量修改控件（支持改文本与地址） | `csv_path` |
@@ -246,7 +247,8 @@ ebpro-hmi-mcp/
 │   ├── objects.py             # 控件字段布局解析
 │   ├── fields.py              # 字段跨度替换（逆序变长替换）
 │   ├── anchor.py              # 锚点定位（按 offset / 描述 / 窗口名称）
-│   ├── document.py            # 会话管理、批量修改、写盘回读校验闸门
+│   ├── mfc_reloc.py           # MFC CArchive 类索引重定位（支持无损克隆新增控件）
+│   ├── document.py            # 会话管理、批量修改、克隆新增、写盘回读校验闸门
 │   ├── assets.py              # 内嵌图片解码（指示灯颜色识别）与 TIA 标签库提取
 │   ├── io_table.py            # 外部 .xlsx/.csv/.json IO 表解析与西门子地址互转
 │   ├── spatial.py             # 窗口空间语义布局提取与邻近文字关联

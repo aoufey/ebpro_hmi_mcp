@@ -32,7 +32,7 @@ from ebpro_hmi.io_table import (  # noqa: E402
 )
 from ebpro_hmi.spatial import build_window_layout  # noqa: E402
 
-SERVER_INFO = {"name": "ebpro-hmi", "version": "0.4.0"}
+SERVER_INFO = {"name": "ebpro-hmi", "version": "0.5.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 _SESSIONS: dict[str, Document] = {}
@@ -577,6 +577,68 @@ def tool_move_to_window(args: dict[str, Any]) -> dict[str, Any]:
     return doc.move_widgets_to_window(offsets, target_window)
 
 
+_CLONE_OVERRIDE_KEYS = frozenset({
+    "text", "labels", "slot", "siemens_address", "area", "reg_type", "address",
+    "tag", "device", "device_slot", "slots", "dx", "dy", "left", "top",
+    "width", "height", "limits", "new_description", "fields",
+})
+
+
+def tool_clone_widgets(args: dict[str, Any]) -> dict[str, Any]:
+    """克隆工程中已有控件（指示灯/文本框/数值显示等）并可选同步修改坐标、文字、地址或标签。"""
+    doc = _doc(args.get("file"))
+    items = args.get("items") or []
+    if not items:
+        raise DocumentError("items 不能为空")
+    target_window = args.get("target_window")
+
+    expanded_offsets: list[int] = []
+    expanded_specs: list[dict[str, Any]] = []
+    for item in items:
+        raw_src = item.get("source_offset") or item.get("offset")
+        if raw_src is None:
+            raise DocumentError("每一项都需要 source_offset（被复制模板控件的 offset）")
+        src_off = int(str(raw_src), 0)
+        count = int(item.get("count", 1))
+        if count < 1 or count > 200:
+            raise DocumentError(f"count 必须在 1..200 之间，收到 {count}")
+        for _ in range(count):
+            expanded_offsets.append(src_off)
+            expanded_specs.append(item)
+
+    res = doc.clone_widgets(expanded_offsets, target_window=target_window)
+
+    # 若调用方同时指定了坐标/文字/地址/标签等覆盖字段，立即应用到对应的新控件并提交
+    cloned_details = res["cloned"]
+    has_overrides = False
+    for detail, spec in zip(cloned_details, expanded_specs):
+        override = {k: v for k, v in spec.items() if k in _CLONE_OVERRIDE_KEYS and v is not None}
+        if override:
+            override["offset"] = detail["new_offset"]
+            edit_res = _apply_item(doc, override)
+            detail["changed"] = edit_res["changed"]
+            has_overrides = True
+
+    if has_overrides and doc.edits:
+        raw_patches = doc.patches()
+        for detail in cloned_details:
+            orig_off = int(detail["new_offset"], 0)
+            shift = sum(len(data) - (end - start) for start, end, data in raw_patches if end <= orig_off)
+            detail["new_offset"] = hex(orig_off + shift)
+        doc.commit_in_memory()
+        # 刷新每个克隆控件的最新 rect 与 labels 以便调用方直接查看
+        for detail in cloned_details:
+            cw = doc.locate_offset(int(detail["new_offset"], 0), include_static=True)
+            detail["rect"] = list(cw.rect) if cw.rect is not None else None
+            detail["labels"] = [t for t in cw.labels if t and t.strip()]
+
+    res["note"] = (
+        "克隆完成且已自动平移全工程受影响的 MFC 类标签；后续偏移已变化，"
+        "继续编辑原有控件请重新调用 hmi_inspect_window 获取最新 offset。"
+    )
+    return res
+
+
 def tool_save(args: dict[str, Any]) -> dict[str, Any]:
     doc = _doc(args.get("file"))
     out_path = args.get("out_path")
@@ -771,6 +833,49 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "target_window": {"type": "string", "description": "目标预留窗口的标题（精确或唯一子串）"},
             },
             "required": ["offsets", "target_window"],
+        },
+    },
+    "hmi_clone_widgets": {
+        "fn": tool_clone_widgets,
+        "description": "复制工程中已有的控件（如指示灯 0x17/0x18、文本框 0x15、数值显示/输入 0x1E/0x1D、开关/按钮 0x19/0x1B/0x21）新增到当前窗口或指定目标窗口，自动分配 seq_index 并同步重定位全工程后续 MFC 类标签；支持在同一次调用中直接修改新控件的坐标、文字、西门子地址、符号标签与上下限。",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "工程路径，省略则用已打开工程"},
+                "target_window": {"type": "string", "description": "可选，目标窗口标题（精确或唯一子串）；省略则复制到首个源控件所在窗口"},
+                "items": {
+                    "type": "array",
+                    "description": "要克隆的控件列表（支持跨窗口复用已有模板控件）",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "source_offset": {"type": "string", "description": "源模板控件的 offset（来自 hmi_inspect_window）"},
+                            "count": {"type": "integer", "description": "复制份数（默认 1，最多 200）"},
+                            "text": {"type": "string", "description": "可选，直接设置新控件文字"},
+                            "labels": {"type": "array", "items": {"type": "string"}, "description": "可选，按状态设置新控件各状态文字"},
+                            "slot": {"type": "integer", "description": "可选，地址槽（0-5），默认自动选择"},
+                            "siemens_address": {"type": "string", "description": "可选，西门子绝对地址（如 I50.6 / Q24.2 / DB200.DBX102.3）"},
+                            "area": {"type": "string", "description": "可选，威纶通地址区名"},
+                            "reg_type": {"type": "integer", "description": "可选，原始 reg_type"},
+                            "address": {"type": "string", "description": "可选，威纶通原始地址串"},
+                            "tag": {"type": "string", "description": "可选，PLC 符号标签名"},
+                            "device": {"type": "string", "description": "可选，PLC 设备名"},
+                            "slots": {"type": "array", "items": {"type": "object"}, "description": "可选，同时修改多个槽位"},
+                            "dx": {"type": "integer", "description": "可选，相对原控件水平平移像素"},
+                            "dy": {"type": "integer", "description": "可选，相对原控件垂直平移像素"},
+                            "left": {"type": "integer", "description": "可选，绝对左边界坐标"},
+                            "top": {"type": "integer", "description": "可选，绝对上边界坐标"},
+                            "width": {"type": "integer", "description": "可选，新宽度"},
+                            "height": {"type": "integer", "description": "可选，新高度"},
+                            "limits": {"type": "array", "items": {"type": "number"}, "description": "可选，数值上下限 [设备下限, 设备上限, 输入下限, 输入上限]"},
+                            "new_description": {"type": "string", "description": "可选，新控件描述"},
+                            "fields": {"type": "object", "description": "可选，任意字段覆盖"},
+                        },
+                        "required": ["source_offset"],
+                    },
+                },
+            },
+            "required": ["items"],
         },
     },
     "hmi_apply_csv": {

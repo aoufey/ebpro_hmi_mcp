@@ -385,7 +385,7 @@ class CBaseObjectData:
         ar = fr.ar
         inst = cls()
         inst.obj_type = ar.read_u8()
-        inst.seq_index = ar.read_u32()
+        inst.seq_index = fr.u32("seq_index")
         inst.state_count = ar.read_u16()
         ar.read_u32()  # aux_136
         inst.aux_rect = (ar.read_i32(), ar.read_i32(), ar.read_i32(), ar.read_i32())

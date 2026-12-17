@@ -13,9 +13,24 @@ import struct
 from dataclasses import dataclass, field as dc_field
 from typing import Any, Iterable
 
-from . import anchor, container
+from . import anchor, container, mfc_reloc
 from .anchor import Widget
 from .fields import Field, apply_patches
+
+CLONEABLE_PART_TYPES = frozenset({
+    0x15,  # 文字
+    0x17,  # 位状态指示灯
+    0x18,  # 字状态指示灯
+    0x19,  # 位状态切换开关
+    0x1A,  # 字状态设定
+    0x1B,  # 交替型切换开关
+    0x1C,  # 多状态切换开关
+    0x1D,  # 数值输入
+    0x1E,  # 数值显示
+    0x1F,  # ASCII 输入
+    0x20,  # ASCII 显示
+    0x21,  # 功能键
+})
 
 
 class DocumentError(ValueError):
@@ -311,12 +326,13 @@ class Document:
                 raise DocumentError(f"控件 0x{off:X} 已经在目标窗口 {dst_title!r} 中")
 
             # 校验尾部紧接下一个合法对象标签或窗口边界
-            nxt_win_present = (wins[src_idx + 1][0] - 4) if src_idx + 1 < len(wins) else len(self.stream)
+            nxt_win_present = (wins[src_idx + 1][0] - 8) if src_idx + 1 < len(wins) else len(self.stream)
             if w.end_offset > nxt_win_present:
                 raise DocumentError(f"控件 0x{off:X} 结束偏移超出窗口范围")
             if w.end_offset < nxt_win_present:
                 nxt_tag = struct.unpack_from("<H", self.stream, w.end_offset)[0]
-                if nxt_tag != 0xFFFF and not (nxt_tag & 0x8000):
+                is_empty_slot = self.stream[w.end_offset : w.end_offset + 4] == b"\x00\x00\x00\x00"
+                if nxt_tag != 0xFFFF and not (nxt_tag & 0x8000) and not is_empty_slot:
                     raise DocumentError(
                         f"控件 0x{off:X} 尾部 0x{w.end_offset:X} 后紧接非对象标签 0x{nxt_tag:04X}，拒绝移动"
                     )
@@ -394,6 +410,241 @@ class Document:
             "target_obj_count_after": new_dst_ocnt,
             "moved": moved_summary,
             "note": "窗口内控件偏移已更新，如需继续编辑请重新调用 hmi_inspect_window 获取最新 offset。",
+        }
+
+    def _window_index_for_offset(self, wins: list[tuple[int, str]], offset: int) -> int:
+        idx = -1
+        for i, (wo, _wt) in enumerate(wins):
+            if wo <= offset:
+                idx = i
+            else:
+                break
+        return idx
+
+    def _find_window_insert_pos(
+        self,
+        wins: list[tuple[int, str]],
+        dst_idx: int,
+        dst_ocnt: int,
+        dst_first_obj: int,
+    ) -> int:
+        """确定目标窗口图层 0 的安全插入点：优先插在最后一个可完整解析控件之后（保持顶层 Z 序）。"""
+        dst_off = wins[dst_idx][0]
+        dst_end = (wins[dst_idx + 1][0] - 8) if dst_idx + 1 < len(wins) else len(self.stream)
+
+        # 扫描目标窗口内的已知控件，找最靠后且尾部边界合法的控件作为插入锚点
+        existing = anchor.locate_in_range(self.stream, self.info, dst_off, dst_end, include_static=True)
+        for w in reversed(existing):
+            if not w.parsed_fully or w.end_offset <= w.offset or w.end_offset > dst_end:
+                continue
+            if w.end_offset == dst_end:
+                return w.end_offset
+            nxt_tag = struct.unpack_from("<H", self.stream, w.end_offset)[0]
+            is_empty_slot = self.stream[w.end_offset : w.end_offset + 4] == b"\x00\x00\x00\x00"
+            if nxt_tag == 0xFFFF or (nxt_tag & 0x8000) or is_empty_slot:
+                return w.end_offset
+
+        # 空窗口或仅含背景时：若有 0x2D 窗口背景则插在其后，否则插在 obj_count 之后
+        dst_insert_pos = dst_first_obj
+        if dst_ocnt > 0 and dst_first_obj + 3 <= len(self.stream):
+            tag0 = struct.unpack_from("<H", self.stream, dst_first_obj)[0]
+            if (tag0 & 0x8000) and tag0 != 0xFFFF and self.stream[dst_first_obj + 2] == 0x2D:
+                bg = anchor.parse_at(self.stream, self.info, dst_first_obj + 2, include_static=True)
+                if bg is not None and bg.parsed_fully and bg.end_offset > dst_first_obj + 2:
+                    dst_insert_pos = bg.end_offset
+        return dst_insert_pos
+
+    def clone_widgets(
+        self,
+        source_offsets: list[int],
+        *,
+        target_window: str | None = None,
+    ) -> dict[str, Any]:
+        """克隆工程中已有控件（如指示灯 0x17、文本框 0x15、数值显示 0x1E 等）并插入目标窗口。
+
+        自动完成：
+            1. 精确提取源控件完整字节块（标准化为 CPartObject 0x8001 标签）；
+            2. 为新控件自动分配目标窗口内递增的 seq_index；
+            3. 目标窗口 obj_count + N；
+            4. 同步重定位插入点之后全工程所有受影响的 MFC 类标签（CCharDouble / stABStructInfo /
+               CTagObject / CDataLog / CDataFormat / CEventLog 及邮件子对象 / CMacroObject）；
+            5. 写入内存流后回读校验每个新控件与 MFC 尾段完整性。
+        """
+        if not source_offsets:
+            raise DocumentError("source_offsets 不能为空")
+
+        # 若此前有变长字段修改尚未刷入流，先按字段位移修正传入的旧偏移，再刷入内存流
+        if self.edits:
+            raw_patches = self.patches()
+            adjusted: list[int] = []
+            for o in source_offsets:
+                off_i = int(o)
+                shift = sum(len(data) - (end - start) for start, end, data in raw_patches if end <= off_i)
+                adjusted.append(off_i + shift)
+            source_offsets = adjusted
+            self.commit_in_memory()
+
+        wins = self.list_windows()
+        if not wins:
+            raise DocumentError("工程中未找到任何窗口")
+
+        # 解析并校验每个源控件（允许同一源控件在列表中出现多次，实现一键复制多个）
+        parsed_sources: list[tuple[int, Widget, bytes]] = []
+        for raw_off in source_offsets:
+            off = int(raw_off)
+            if off < 2 or off >= len(self.stream):
+                raise DocumentError(f"源控件偏移越界: 0x{off:X}")
+            src_idx = self._window_index_for_offset(wins, off)
+            if src_idx < 0:
+                raise DocumentError(f"源控件 0x{off:X} 不属于任何窗口")
+            w = anchor.parse_at(self.stream, self.info, off, include_static=True)
+            if w is None or not w.parsed_fully or w.end_offset <= off:
+                raise DocumentError(f"源控件 0x{off:X} 无法完整解析尾部边界，无法克隆")
+            if w.part_type not in CLONEABLE_PART_TYPES:
+                raise DocumentError(
+                    f"源控件 0x{off:X} ({w.type_name}, 0x{w.part_type:02X}) 暂不支持克隆；"
+                    f"当前支持指示灯(0x17/0x18)、文本框(0x15)、数值显示/输入(0x1E/0x1D)、开关/按钮(0x19/0x1B/0x21)等常规控件"
+                )
+
+            nxt_win_present = (wins[src_idx + 1][0] - 8) if src_idx + 1 < len(wins) else len(self.stream)
+            if w.end_offset > nxt_win_present:
+                raise DocumentError(f"源控件 0x{off:X} 结束偏移超出窗口范围")
+            if w.end_offset < nxt_win_present:
+                nxt_tag = struct.unpack_from("<H", self.stream, w.end_offset)[0]
+                is_empty_slot = self.stream[w.end_offset : w.end_offset + 4] == b"\x00\x00\x00\x00"
+                if nxt_tag != 0xFFFF and not (nxt_tag & 0x8000) and not is_empty_slot:
+                    raise DocumentError(
+                        f"源控件 0x{off:X} 尾部 0x{w.end_offset:X} 后紧接非对象标签 0x{nxt_tag:04X}，拒绝克隆"
+                    )
+
+            # 提取对象体并标准化前置 MFC 标签为 0x8001 (CPartObject)
+            tag = struct.unpack_from("<H", self.stream, off - 2)[0]
+            if tag == 0x8001:
+                raw_blob = self.stream[off - 2 : w.end_offset]
+            elif off >= 17 and self.stream[off - 17 : off] == b"\xff\xff\x01\x00\x0b\x00CPartObject":
+                raw_blob = struct.pack("<H", 0x8001) + self.stream[off : w.end_offset]
+            else:
+                raise DocumentError(
+                    f"源控件 0x{off:X} 前置 MFC 标签为 0x{tag:04X}（非 CPartObject 0x8001），拒绝克隆"
+                )
+
+            # 严禁克隆体内含 0xFFFF 类注册的复合对象
+            if mfc_reloc.find_all_class_regs(raw_blob, 2):
+                raise DocumentError(f"源控件 0x{off:X} 内部包含 MFC 类注册，拒绝克隆")
+
+            parsed_sources.append((src_idx, w, raw_blob))
+
+        # 确定目标窗口：省略时默认克隆到第一个源控件所在窗口
+        if target_window:
+            dst_idx, dst_off, dst_title = self._resolve_window(target_window)
+        else:
+            dst_idx = parsed_sources[0][0]
+            dst_off, dst_title = wins[dst_idx]
+
+        dst_lcnt, dst_ocnt_off, dst_ocnt, dst_first_obj = anchor.parse_window_layer0(self.stream, dst_off)
+        if dst_lcnt != 1:
+            raise DocumentError(f"目标窗口 {dst_title!r} 有 {dst_lcnt} 个图层，当前仅支持单图层窗口")
+
+        dst_insert_pos = self._find_window_insert_pos(wins, dst_idx, dst_ocnt, dst_first_obj)
+
+        # 统计目标窗口内各 part_type 当前最大的 seq_index，给新克隆控件依次分配唯一序号
+        dst_end = (wins[dst_idx + 1][0] - 8) if dst_idx + 1 < len(wins) else len(self.stream)
+        existing_in_dst = anchor.locate_in_range(self.stream, self.info, dst_off, dst_end, include_static=True)
+        max_seq_by_type: dict[int, int] = {}
+        for ew in existing_in_dst:
+            sf = ew.fields.get("seq_index")
+            if sf is not None:
+                cur_max = max_seq_by_type.get(ew.part_type, -1)
+                if int(sf.value) > cur_max:
+                    max_seq_by_type[ew.part_type] = int(sf.value)
+
+        cloned_blobs: list[bytes] = []
+        expected_clones: list[tuple[int, int, int, int, Widget]] = []  # (rel_start, blob_len, pt, new_seq, src_w)
+        rel_cursor = 0
+        for _src_idx, src_w, raw_blob in parsed_sources:
+            blob_ba = bytearray(raw_blob)
+            new_seq = max_seq_by_type.get(src_w.part_type, -1) + 1
+            max_seq_by_type[src_w.part_type] = new_seq
+            sf = src_w.fields.get("seq_index")
+            if sf is not None:
+                # raw_blob[2:] 对应 self.stream[src_w.offset : src_w.end_offset]
+                rel_seq = 2 + (sf.start - src_w.offset)
+                if 2 <= rel_seq and rel_seq + 4 <= len(blob_ba):
+                    struct.pack_into("<I", blob_ba, rel_seq, new_seq)
+            blob_bytes = bytes(blob_ba)
+            cloned_blobs.append(blob_bytes)
+            expected_clones.append((rel_cursor, len(blob_bytes), src_w.part_type, new_seq, src_w))
+            rel_cursor += len(blob_bytes)
+
+        delta = len(cloned_blobs)
+        # 计算插入点之后全部 MFC 类标签重定位补丁
+        try:
+            reloc_patches, reloc_counts = mfc_reloc.build_relocation_patches(self.stream, dst_insert_pos, delta)
+        except mfc_reloc.MfcRelocationError as exc:
+            raise DocumentError(str(exc)) from exc
+
+        patches: list[tuple[int, int, bytes]] = [
+            (dst_ocnt_off, dst_ocnt_off + 4, struct.pack("<I", dst_ocnt + delta)),
+            (dst_insert_pos, dst_insert_pos, b"".join(cloned_blobs)),
+        ]
+        patches.extend(reloc_patches)
+        new_stream = apply_patches(self.stream, patches)
+
+        # 回读校验 1：窗口总数与目标窗口 obj_count
+        new_wins = anchor.find_windows(new_stream)
+        if len(new_wins) != len(wins):
+            raise DocumentError(f"克隆后窗口数量变化 ({len(wins)} -> {len(new_wins)})，已中止")
+        _, _, new_dst_ocnt, _ = anchor.parse_window_layer0(new_stream, new_wins[dst_idx][0])
+        if new_dst_ocnt != dst_ocnt + delta:
+            raise DocumentError(f"克隆后目标窗口 obj_count 校验失败 ({new_dst_ocnt} != {dst_ocnt + delta})")
+
+        # 回读校验 2：逐个解析新插入的克隆控件
+        inserted_details: list[dict[str, Any]] = []
+        for rel_start, blob_len, expected_pt, expected_seq, src_w in expected_clones:
+            new_type_off = dst_insert_pos + rel_start + 2
+            cw = anchor.parse_at(new_stream, self.info, new_type_off, include_static=True)
+            if cw is None or not cw.parsed_fully:
+                raise DocumentError(f"克隆后无法在新偏移 0x{new_type_off:X} 回读控件")
+            if cw.part_type != expected_pt:
+                raise DocumentError(f"克隆后控件类型不符: 期望 0x{expected_pt:02X}，实际 0x{cw.part_type:02X}")
+            if cw.end_offset != dst_insert_pos + rel_start + blob_len:
+                raise DocumentError(
+                    f"克隆后控件尾边界不符: 期望 0x{dst_insert_pos + rel_start + blob_len:X}，实际 0x{cw.end_offset:X}"
+                )
+            inserted_details.append({
+                "source_offset": hex(src_w.offset),
+                "new_offset": hex(new_type_off),
+                "part_type": f"0x{cw.part_type:02X}",
+                "type_name": cw.type_name,
+                "seq_index": expected_seq,
+                "rect": list(cw.rect) if cw.rect is not None else None,
+                "labels": [t for t in cw.labels if t and t.strip()],
+                "bytes": blob_len,
+            })
+
+        # 回读校验 3：确认新流的 MFC 尾段依然可完整解析（证明平移后的类标签无错位）
+        new_after_insert = dst_insert_pos + rel_cursor
+        try:
+            re_relocs = mfc_reloc.collect_mfc_tag_relocations(new_stream, new_after_insert)
+        except mfc_reloc.MfcRelocationError as exc:
+            raise DocumentError(f"克隆后 MFC 尾段自检失败: {exc}") from exc
+        if len(re_relocs) != len(reloc_patches):
+            raise DocumentError(
+                f"克隆后 MFC 类标签数量变化 ({len(reloc_patches)} -> {len(re_relocs)})，已中止"
+            )
+
+        self.stream = new_stream
+        self._windows_cache = new_wins
+        self._dirty = True
+        self._committed_widgets += delta
+        return {
+            "cloned_count": delta,
+            "target_window": dst_title,
+            "target_obj_count_before": dst_ocnt,
+            "target_obj_count_after": new_dst_ocnt,
+            "relocated_mfc_tags": len(reloc_patches),
+            "relocated_by_class": reloc_counts,
+            "cloned": inserted_details,
         }
 
     # ---- 保存 ----
